@@ -1,5 +1,3 @@
-import { createHash } from 'node:crypto';
-
 const API_VERSION = '2026.09.25';
 const HOSTS = ['music.gdstudio.xyz', 'music.gdstudio.org'];
 const ALLOWED_SOURCES = new Set(['netease', 'joox', 'bilibili']);
@@ -34,10 +32,62 @@ function normalizeVersion(version) {
   return String(version).split('.').map(part => part.length === 1 ? '0' + part : part).join('');
 }
 
+function gdStudioMd5(message) {
+  // GD Studio's client uses a custom MD5 table. It is intentionally not
+  // identical to Node's built-in MD5 constants (notably 0xFCFEA3F8).
+  const input = Buffer.from(String(message), 'utf8');
+  const bitLength = BigInt(input.length) * 8n;
+  let paddedLength = input.length + 1;
+  while (paddedLength % 64 !== 56) paddedLength++;
+  const data = Buffer.alloc(paddedLength + 8);
+  input.copy(data, 0);
+  data[input.length] = 0x80;
+  data.writeBigUInt64LE(bitLength, paddedLength);
+
+  const shifts = [
+    7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22,
+    5,9,14,20,5,9,14,20,5,9,14,20,5,9,14,20,
+    4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23,
+    6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21
+  ];
+  const table = [
+    0xD76AA478,0xE8C7B756,0x242070DB,0xC1BDCEEE,0xF57C0FAF,0x4787C62A,0xA8304613,0xFD469501,
+    0x698098D8,0x8B44F7AF,0xFFFF5BB1,0x895CD7BE,0x6B901122,0xFD987193,0xA679438E,0x49B40821,
+    0xF61E2562,0xC040B340,0x265E5A51,0xE9B6C7AA,0xD62F105D,0x02441453,0xD8A1E681,0xE7D3FBC8,
+    0x21E1CDE6,0xC33707D6,0xF4D50D87,0x455A14ED,0xA9E3E905,0xFCFEA3F8,0x676F02D9,0x8D2A4C8A,
+    0xFFFA3942,0x8771F681,0x6D9D6122,0xFDE5380C,0xA4BEEA44,0x4BDECFA9,0xF6BB4B60,0xBEBFBC70,
+    0x289B7EC6,0xEAA127FA,0xD4EF3085,0x04881D05,0xD9D4D039,0xE6DB99E5,0x1FA27CF8,0xC4AC5665,
+    0xF4292244,0x432AFF97,0xAB9423A7,0xFC93A039,0x655B59C3,0x8F0CCC92,0xFFEFF47D,0x85845DD1,
+    0x6FA87E4F,0xFE2CE6E0,0xA3014314,0x4E0811A1,0xF7537E82,0xBD3AF235,0x2AD7D2BB,0xEB86D391
+  ];
+  const leftRotate = (x, amount) => ((x << amount) | (x >>> (32 - amount))) >>> 0;
+  let a0=0x67452301, b0=0xEFCDAB89, c0=0x98BADCFE, d0=0x10325476;
+  for (let offset=0; offset<data.length; offset+=64) {
+    const words = new Uint32Array(16);
+    for (let i=0;i<16;i++) words[i]=data.readUInt32LE(offset+i*4);
+    let a=a0,b=b0,c=c0,d=d0;
+    for (let i=0;i<64;i++) {
+      let f,g;
+      if (i<16) { f=(b&c)|((~b)&d); g=i; }
+      else if (i<32) { f=(d&b)|(c&(~d)); g=(5*i+1)%16; }
+      else if (i<48) { f=b^c^d; g=(3*i+5)%16; }
+      else { f=c^(b|(~d)); g=(7*i)%16; }
+      f=(f+a+table[i]+words[g])>>>0;
+      const next=(b+leftRotate(f,shifts[i]))>>>0;
+      a=d; d=c; c=b; b=next;
+    }
+    a0=(a0+a)>>>0; b0=(b0+b)>>>0; c0=(c0+c)>>>0; d0=(d0+d)>>>0;
+  }
+  const out=Buffer.alloc(16);
+  out.writeUInt32LE(a0,0); out.writeUInt32LE(b0,4);
+  out.writeUInt32LE(c0,8); out.writeUInt32LE(d0,12);
+  return out.toString('hex');
+}
+
 function signature(payload, serverTime, host) {
   const timePrefix = String(serverTime).slice(0, 9);
   const signedText = `${timePrefix}|${host}|${normalizeVersion(API_VERSION)}|${payload}`;
-  return createHash('md5').update(signedText, 'utf8').digest('hex').slice(-8).toUpperCase();
+  return gdStudioMd5(signedText).slice(-8).toUpperCase();
 }
 
 function providerHeaders(host) {
@@ -157,8 +207,17 @@ export default {
 
     const url = new URL(request.url);
     const action = String(url.searchParams.get('action') || '').toLowerCase();
-    if (action === 'health') return json({ ok: true, service: 'LOVE RECORD Music Proxy', provider: 'GD Studio', apiVersion: API_VERSION });
-    if (!['search', 'url'].includes(action)) return json({ error: 'action 必须是 search 或 url' }, 400);
+    if (action === 'health') return json({ ok: true, service: 'LOVE RECORD Music Proxy', provider: 'GD Studio', apiVersion: API_VERSION, signer: 'GD Studio custom MD5' });
+    if (action === 'diagnose') {
+      try {
+        const result = await requestGdStudio({ action: 'search', source: 'netease', name: 'Turning Page', count: 5, pages: 1 });
+        const rows = Array.isArray(result.data) ? result.data : [];
+        return json({ ok: true, upstream: result.host, searchResultCount: rows.length, sample: rows.slice(0, 2).map(x => ({ name: x.name || x.title || '', artist: x.artist || [] })) });
+      } catch (error) {
+        return json({ ok: false, error: error.message || '上游诊断失败' }, 502);
+      }
+    }
+    if (!['search', 'url'].includes(action)) return json({ error: 'action 必须是 search、url 或 diagnose' }, 400);
 
     const source = String(url.searchParams.get('source') || 'netease').toLowerCase();
     if (!ALLOWED_SOURCES.has(source)) return json({ error: '当前仅开放网易云、JOOX 和哔哩哔哩来源' }, 400);
