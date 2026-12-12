@@ -1,12 +1,12 @@
 {
   "name": "love-record-music-proxy",
   "private": true,
-  "version": "1.3.0",
+  "version": "1.3.1",
   "type": "module",
   "engines": {
     "node": ">=20"
   },
   "scripts": {
-    "test": "node tests/failover-smoke.mjs"
+    "test": "node test/failover-smoke.mjs"
   }
 }
