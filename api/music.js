@@ -18,6 +18,9 @@ const RATE_WINDOW_MS = 5 * 60 * 1000;
 const SEARCH_CACHE_MS = 3 * 60 * 1000;
 // Play URLs can be signed and expire. Keep them only briefly; never reuse a stale 10-minute link.
 const PLAY_URL_CACHE_MS = 15 * 1000;
+// GD Studio's current web-client signing protocol (client implementation 2026.09.25).
+// The signature is host-specific and must be regenerated for every upstream host.
+const GDSTUDIO_CLIENT_VERSION = '2026.09.25';
 
 const CORS = {
   'Access-Control-Allow-Origin': '*',
@@ -79,40 +82,131 @@ function parseProviderBody(text) {
   return data;
 }
 
+// Small dependency-free MD5 implementation so the function also works in
+// Vercel's Web Standard/Edge-compatible runtime without importing node:crypto.
+function md5Hex(input) {
+  const bytes = new TextEncoder().encode(String(input));
+  const bitLength = bytes.length * 8;
+  const paddedLength = Math.ceil((bytes.length + 9) / 64) * 64;
+  const padded = new Uint8Array(paddedLength);
+  padded.set(bytes);
+  padded[bytes.length] = 0x80;
+  const view = new DataView(padded.buffer);
+  view.setUint32(paddedLength - 8, bitLength >>> 0, true);
+  view.setUint32(paddedLength - 4, Math.floor(bitLength / 0x100000000), true);
+
+  const shifts = [
+    7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22,
+    5,9,14,20,5,9,14,20,5,9,14,20,5,9,14,20,
+    4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23,
+    6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21,
+  ];
+  const constants = Array.from({ length: 64 }, (_, i) => Math.floor(Math.abs(Math.sin(i + 1)) * 0x100000000) >>> 0);
+  let a0 = 0x67452301, b0 = 0xefcdab89, c0 = 0x98badcfe, d0 = 0x10325476;
+  const words = new Uint32Array(16);
+
+  for (let offset = 0; offset < paddedLength; offset += 64) {
+    for (let i = 0; i < 16; i++) words[i] = view.getUint32(offset + i * 4, true);
+    let a = a0, b = b0, c = c0, d = d0;
+    for (let i = 0; i < 64; i++) {
+      let f, g;
+      if (i < 16) { f = (b & c) | (~b & d); g = i; }
+      else if (i < 32) { f = (d & b) | (~d & c); g = (5 * i + 1) % 16; }
+      else if (i < 48) { f = b ^ c ^ d; g = (3 * i + 5) % 16; }
+      else { f = c ^ (b | ~d); g = (7 * i) % 16; }
+      const sum = (a + f + constants[i] + words[g]) >>> 0;
+      const shift = shifts[i];
+      const rotated = ((sum << shift) | (sum >>> (32 - shift))) >>> 0;
+      const nextB = (b + rotated) >>> 0;
+      a = d; d = c; c = b; b = nextB;
+    }
+    a0 = (a0 + a) >>> 0; b0 = (b0 + b) >>> 0;
+    c0 = (c0 + c) >>> 0; d0 = (d0 + d) >>> 0;
+  }
+
+  const out = new Uint8Array(16);
+  const outView = new DataView(out.buffer);
+  outView.setUint32(0, a0, true); outView.setUint32(4, b0, true);
+  outView.setUint32(8, c0, true); outView.setUint32(12, d0, true);
+  return Array.from(out, byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+function encodeURIComponentLikeGDStudio(value) {
+  // Match the JavaScript client's encodeURIComponent + explicit RFC3986 escapes.
+  return encodeURIComponent(String(value)).replace(/[!'()*]/g, char => '%' + char.charCodeAt(0).toString(16).toUpperCase());
+}
+
+function normalizeClientVersion(version) {
+  return String(version).split('.').map(part => part.length === 1 ? part.padStart(2, '0') : part).join('');
+}
+
+function makeGDStudioSignature(payload, serverTime, host) {
+  const timePrefix = String(serverTime).slice(0, 9);
+  const versionText = normalizeClientVersion(GDSTUDIO_CLIENT_VERSION);
+  const encodedPayload = encodeURIComponentLikeGDStudio(payload);
+  return md5Hex(`${timePrefix}|${host}|${versionText}|${encodedPayload}`).slice(-8).toUpperCase();
+}
+
+const providerHeaders = host => ({
+  'Accept': 'application/json, text/javascript, */*; q=0.01',
+  'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+  'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36',
+  'Origin': `https://${host}`,
+  'Referer': `https://${host}/`,
+  'X-Requested-With': 'XMLHttpRequest',
+});
+
+async function getGDStudioServerTime(host, timeoutMs = 8000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(`https://${host}/time`, {
+      method: 'GET', cache: 'no-store', headers: providerHeaders(host), signal: controller.signal,
+    });
+    const value = (await response.text()).trim();
+    if (response.ok && /^\d{9,13}$/.test(value)) return { value, source: 'provider' };
+  } catch {
+    // Match the maintained public client: if /time is temporarily unavailable,
+    // fall back to local Unix time. A bad signature will still be surfaced as 401.
+  } finally {
+    clearTimeout(timer);
+  }
+  return { value: String(Math.floor(Date.now() / 1000)), source: 'local-fallback' };
+}
+
 async function requestProvider(params, { timeoutMs = 12000, retries = 1, rateRequest = null } = {}) {
   const failures = [];
 
   for (const upstream of UPSTREAMS) {
-    const url = new URL(upstream.api);
-    for (const [key, value] of Object.entries(params)) {
-      if (value !== undefined && value !== null && value !== '') url.searchParams.set(key, String(value));
-    }
+    const host = new URL(upstream.api).host;
 
     for (let attempt = 0; attempt <= retries; attempt++) {
-      // Count actual outbound provider calls, including a domain failover or retry.
+      // Count actual api.php calls (not the required /time synchronization call).
       if (rateRequest && !checkRateLimit(rateRequest)) {
-        const error = new Error('LOVE RECORD 音乐代理已达到本 IP 的频率保护上限（5 分钟 44 次上游请求），请稍后再试。');
+        const error = new Error('LOVE RECORD 音乐代理已达到本 IP 的频率保护上限（5 分钟 44 次上游 API 请求），请稍后再试。');
         error.status = 429;
         error.localRateLimit = true;
         error.upstreamFailures = failures;
         throw error;
       }
+
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
+        // GD Studio requires a short-lived, host-bound signature for search and
+        // playback requests. The .org signature must be calculated with its own host.
+        const actionPayload = params.types === 'search' ? params.name : params.id;
+        const serverTime = await getGDStudioServerTime(host, Math.min(timeoutMs, 8000));
+        const signedParams = { ...params, s: makeGDStudioSignature(actionPayload, serverTime.value, host) };
+        const url = new URL(upstream.api);
+        for (const [key, value] of Object.entries(signedParams)) {
+          if (value !== undefined && value !== null && value !== '') url.searchParams.set(key, String(value));
+        }
+
         const response = await fetch(url.toString(), {
-          method: 'GET',
-          redirect: 'follow',
-          cache: 'no-store',
-          headers: {
-            'Accept': 'application/json, text/plain, */*',
-            'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-            'Origin': upstream.origin.replace(/\/$/, ''),
-            'Referer': upstream.origin,
-            'X-Requested-With': 'XMLHttpRequest',
-          },
-          signal: controller.signal,
+          method: 'GET', redirect: 'follow', cache: 'no-store',
+          headers: providerHeaders(host), signal: controller.signal,
         });
         const text = await response.text();
         if (!response.ok) {
@@ -121,11 +215,13 @@ async function requestProvider(params, { timeoutMs = 12000, retries = 1, rateReq
           error.retryAfter = response.headers.get('retry-after');
           throw error;
         }
+        const data = parseProviderBody(text);
         return {
-          data: parseProviderBody(text),
+          data,
           status: response.status,
           upstream: { id: upstream.id, label: upstream.label, api: upstream.api },
           failedOver: upstream.id !== UPSTREAMS[0].id,
+          signature: { version: GDSTUDIO_CLIENT_VERSION, timeSource: serverTime.source },
         };
       } catch (caught) {
         let error = caught;
@@ -137,25 +233,28 @@ async function requestProvider(params, { timeoutMs = 12000, retries = 1, rateReq
           error.status = 0;
         }
         const status = Number(error.status || 0);
-        failures.push({ host: new URL(upstream.api).host, status, message: error.message || '连接失败' });
+        failures.push({ host, status, message: error.message || '连接失败' });
 
-        // Respect the provider's published rate limit; a 429 is not a reason to
-        // send the same request to its alternate domain.
+        // A 401/400 indicates a rejected request/signature, not a host outage.
+        // Surface it instead of cycling through more hosts with a bad protocol.
         if (status === 429) {
           if (!error.localRateLimit) error.message = `GD Studio 返回 HTTP 429：已触发上游频率限制，请稍后重试。${error.retryAfter ? ` Retry-After: ${error.retryAfter}` : ''}`;
           error.upstreamFailures = failures;
           throw error;
+        }
+        if (status === 400 || status === 401 || status === 422) {
+          const fatal = new Error(`GD Studio ${host} 拒绝了已签名请求（HTTP ${status}）：${error.message}`);
+          fatal.status = status;
+          fatal.upstreamFailures = failures;
+          throw fatal;
         }
 
         if (attempt < retries && RETRYABLE_SAME_HOST.has(status)) {
           await new Promise(resolve => setTimeout(resolve, 450 * (attempt + 1)));
           continue;
         }
-
-        // Move to the alternate official host for gateway, DNS, connection,
-        // and host-level failures. Do not fabricate an independent provider.
         if (!FAILOVER_STATUSES.has(status)) {
-          const fatal = new Error(`GD Studio ${new URL(upstream.api).host}：${error.message}`);
+          const fatal = new Error(`GD Studio ${host}：${error.message}`);
           fatal.status = status || 502;
           fatal.upstreamFailures = failures;
           throw fatal;
@@ -173,6 +272,7 @@ async function requestProvider(params, { timeoutMs = 12000, retries = 1, rateReq
   error.upstreamFailures = failures;
   throw error;
 }
+
 function makeParams(url, action) {
   const source = String(url.searchParams.get('source') || 'netease').toLowerCase();
   if (!ALLOWED_SOURCES.has(source)) {
@@ -236,11 +336,12 @@ export default {
       return json({
         ok: true,
         service: 'LOVE RECORD Music Proxy',
-        version: '1.3.0',
+        version: '1.3.1',
         provider: 'GD Studio',
         preferredUpstream: UPSTREAM_API,
         failoverUpstreams: UPSTREAMS.map(item => ({ label: item.label, api: item.api })),
         apiMode: 'vercel-fetch-web-standard',
+        signature: { enabled: true, clientVersion: GDSTUDIO_CLIENT_VERSION, payload: 'encoded search keyword or track id', timeEndpoint: '/time', hostBound: true },
         cache: { searchSeconds: SEARCH_CACHE_MS / 1000, playUrlSeconds: PLAY_URL_CACHE_MS / 1000, note: 'serverless instance cache; best-effort only' },
       });
     }
