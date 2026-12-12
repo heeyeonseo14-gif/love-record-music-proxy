@@ -1,5 +1,13 @@
-const UPSTREAM_API = 'https://music-api.gdstudio.xyz/api.php';
-const PROVIDER_SITE = 'https://music.gdstudio.xyz/';
+// GD Studio publishes an international endpoint and an alternate official host.
+// The second host is the same provider's domestic/direct edition, not an independent
+// music provider. It is used only when the international API host is unreachable.
+const UPSTREAMS = [
+  { id: 'international', label: 'GD Studio 国际版', api: 'https://music-api.gdstudio.xyz/api.php', origin: 'https://music.gdstudio.xyz/' },
+  { id: 'alternate', label: 'GD Studio 备用域名', api: 'https://music.gdstudio.org/api.php', origin: 'https://music.gdstudio.org/' },
+];
+const UPSTREAM_API = UPSTREAMS[0].api;
+const RETRYABLE_SAME_HOST = new Set([0, 408, 425, 500, 502, 503, 504]);
+const FAILOVER_STATUSES = new Set([0, 403, 404, 408, 425, 500, 502, 503, 504, 521, 522, 523, 524, 525, 526]);
 const ALLOWED_SOURCES = new Set(['netease', 'joox', 'bilibili']);
 const ALLOWED_BITRATES = new Set([128, 192, 320, 740, 999]);
 const CACHE = new Map();
@@ -7,9 +15,9 @@ const RATE = new Map();
 const CACHE_LIMIT = 160;
 const MAX_REQUESTS_PER_IP_PER_5M = 44;
 const RATE_WINDOW_MS = 5 * 60 * 1000;
-const SEARCH_CACHE_MS = 5 * 60 * 1000;
+const SEARCH_CACHE_MS = 3 * 60 * 1000;
 // Play URLs can be signed and expire. Keep them only briefly; never reuse a stale 10-minute link.
-const PLAY_URL_CACHE_MS = 20 * 1000;
+const PLAY_URL_CACHE_MS = 15 * 1000;
 
 const CORS = {
   'Access-Control-Allow-Origin': '*',
@@ -71,57 +79,100 @@ function parseProviderBody(text) {
   return data;
 }
 
-async function requestProvider(params, { timeoutMs = 14000, retries = 1 } = {}) {
-  const url = new URL(UPSTREAM_API);
-  for (const [key, value] of Object.entries(params)) {
-    if (value !== undefined && value !== null && value !== '') url.searchParams.set(key, String(value));
-  }
+async function requestProvider(params, { timeoutMs = 12000, retries = 1, rateRequest = null } = {}) {
+  const failures = [];
 
-  let lastError;
-  for (let attempt = 0; attempt <= retries; attempt++) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    try {
-      const response = await fetch(url.toString(), {
-        method: 'GET',
-        redirect: 'follow',
-        cache: 'no-store',
-        headers: {
-          'Accept': 'application/json, text/plain, */*',
-          'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-          'Origin': 'https://music.gdstudio.xyz',
-          'Referer': PROVIDER_SITE,
-          'X-Requested-With': 'XMLHttpRequest',
-        },
-        signal: controller.signal,
-      });
-      const text = await response.text();
-      if (!response.ok) {
-        const error = new Error(`GD Studio 上游 HTTP ${response.status}${text ? `：${text.replace(/\s+/g, ' ').slice(0, 180)}` : ''}`);
-        error.status = response.status;
-        error.retryAfter = response.headers.get('retry-after');
+  for (const upstream of UPSTREAMS) {
+    const url = new URL(upstream.api);
+    for (const [key, value] of Object.entries(params)) {
+      if (value !== undefined && value !== null && value !== '') url.searchParams.set(key, String(value));
+    }
+
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      // Count actual outbound provider calls, including a domain failover or retry.
+      if (rateRequest && !checkRateLimit(rateRequest)) {
+        const error = new Error('LOVE RECORD 音乐代理已达到本 IP 的频率保护上限（5 分钟 44 次上游请求），请稍后再试。');
+        error.status = 429;
+        error.localRateLimit = true;
+        error.upstreamFailures = failures;
         throw error;
       }
-      return { data: parseProviderBody(text), status: response.status };
-    } catch (error) {
-      if (error.name === 'AbortError') {
-        lastError = new Error('GD Studio 上游请求超时');
-        lastError.status = 504;
-      } else {
-        lastError = error;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const response = await fetch(url.toString(), {
+          method: 'GET',
+          redirect: 'follow',
+          cache: 'no-store',
+          headers: {
+            'Accept': 'application/json, text/plain, */*',
+            'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+            'Origin': upstream.origin.replace(/\/$/, ''),
+            'Referer': upstream.origin,
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          signal: controller.signal,
+        });
+        const text = await response.text();
+        if (!response.ok) {
+          const error = new Error(`上游 HTTP ${response.status}${text ? `：${text.replace(/\s+/g, ' ').slice(0, 140)}` : ''}`);
+          error.status = response.status;
+          error.retryAfter = response.headers.get('retry-after');
+          throw error;
+        }
+        return {
+          data: parseProviderBody(text),
+          status: response.status,
+          upstream: { id: upstream.id, label: upstream.label, api: upstream.api },
+          failedOver: upstream.id !== UPSTREAMS[0].id,
+        };
+      } catch (caught) {
+        let error = caught;
+        if (caught.name === 'AbortError') {
+          error = new Error('请求超时');
+          error.status = 504;
+        }
+        if (!Number(error.status) && (caught instanceof TypeError || /fetch failed|network|socket/i.test(caught.message || ''))) {
+          error.status = 0;
+        }
+        const status = Number(error.status || 0);
+        failures.push({ host: new URL(upstream.api).host, status, message: error.message || '连接失败' });
+
+        // Respect the provider's published rate limit; a 429 is not a reason to
+        // send the same request to its alternate domain.
+        if (status === 429) {
+          if (!error.localRateLimit) error.message = `GD Studio 返回 HTTP 429：已触发上游频率限制，请稍后重试。${error.retryAfter ? ` Retry-After: ${error.retryAfter}` : ''}`;
+          error.upstreamFailures = failures;
+          throw error;
+        }
+
+        if (attempt < retries && RETRYABLE_SAME_HOST.has(status)) {
+          await new Promise(resolve => setTimeout(resolve, 450 * (attempt + 1)));
+          continue;
+        }
+
+        // Move to the alternate official host for gateway, DNS, connection,
+        // and host-level failures. Do not fabricate an independent provider.
+        if (!FAILOVER_STATUSES.has(status)) {
+          const fatal = new Error(`GD Studio ${new URL(upstream.api).host}：${error.message}`);
+          fatal.status = status || 502;
+          fatal.upstreamFailures = failures;
+          throw fatal;
+        }
+        break;
+      } finally {
+        clearTimeout(timer);
       }
-      const status = Number(lastError.status || 0);
-      const canRetry = attempt < retries && [0, 502, 503, 504].includes(status);
-      if (!canRetry) break;
-      await new Promise(resolve => setTimeout(resolve, 700 * (attempt + 1)));
-    } finally {
-      clearTimeout(timer);
     }
   }
-  throw lastError || new Error('GD Studio 上游请求失败');
-}
 
+  const summary = failures.map(item => `${item.host}（${item.status || '连接失败'}）`).join('；');
+  const error = new Error(`GD Studio 的官方音乐接口暂时都无法连接：${summary || '未知网络错误'}。请稍后重试；本地音乐仍可播放。`);
+  error.status = 502;
+  error.upstreamFailures = failures;
+  throw error;
+}
 function makeParams(url, action) {
   const source = String(url.searchParams.get('source') || 'netease').toLowerCase();
   if (!ALLOWED_SOURCES.has(source)) {
@@ -185,23 +236,21 @@ export default {
       return json({
         ok: true,
         service: 'LOVE RECORD Music Proxy',
-        version: '1.2.0',
+        version: '1.3.0',
         provider: 'GD Studio',
-        upstream: UPSTREAM_API,
+        preferredUpstream: UPSTREAM_API,
+        failoverUpstreams: UPSTREAMS.map(item => ({ label: item.label, api: item.api })),
         apiMode: 'vercel-fetch-web-standard',
-        cache: { searchSeconds: SEARCH_CACHE_MS / 1000, playUrlSeconds: PLAY_URL_CACHE_MS / 1000 },
+        cache: { searchSeconds: SEARCH_CACHE_MS / 1000, playUrlSeconds: PLAY_URL_CACHE_MS / 1000, note: 'serverless instance cache; best-effort only' },
       });
     }
 
     if (action === 'diagnose') {
       // Diagnose both halves of the pipeline: search results and a real play-URL lookup.
-      if (!checkRateLimit(request, 4)) {
-        return json({ ok: false, error: '请求过于频繁，请稍后再试。' }, 429);
-      }
       try {
         const search = await requestProvider({
           types: 'search', source: 'netease', name: 'First Snow', count: 3, pages: 1,
-        }, { retries: 1 });
+        }, { retries: 1, rateRequest: request });
         const rows = extractRows(search.data);
         let playback = { checked: false, available: false, message: '搜索接口已响应，但没有可用于测试播放的曲目' };
         if (rows.length) {
@@ -212,9 +261,11 @@ export default {
             try {
               const resolved = await requestProvider({
                 types: 'url', source: String(first.source || 'netease'), id, br: 320,
-              }, { retries: 1 });
+              }, { retries: 1, rateRequest: request });
               playback.available = !!extractPlayableUrl(resolved.data);
               playback.message = playback.available ? '已成功取得歌曲播放地址' : '搜索成功，但上游没有返回有效播放地址';
+              playback.upstream = resolved.upstream?.label || 'GD Studio';
+              playback.failedOver = !!resolved.failedOver;
             } catch (error) {
               playback.message = error.message || '播放地址解析失败';
             }
@@ -224,13 +275,15 @@ export default {
           ok: true,
           upstreamSearchReachable: true,
           upstreamStatus: search.status,
+          searchUpstream: search.upstream?.label || 'GD Studio',
+          searchFailedOver: !!search.failedOver,
           resultCount: rows.length,
           playback,
-          upstream: new URL(UPSTREAM_API).host,
+          upstream: search.upstream?.api || UPSTREAM_API,
         });
       } catch (error) {
         const status = Number(error.status || 502);
-        return json({ ok: false, upstream: new URL(UPSTREAM_API).host, error: error.message }, status);
+        return json({ ok: false, upstream: new URL(UPSTREAM_API).host, tried: error.upstreamFailures || [], error: error.message }, status);
       }
     }
 
@@ -247,23 +300,24 @@ export default {
 
     const cacheKey = JSON.stringify(params);
     const cached = cacheGet(cacheKey);
-    if (cached !== null) return json({ ok: true, data: cached, cached: true });
-
-    if (!checkRateLimit(request)) {
-      return json({ error: '请求过于频繁。GD Studio 公布的限制为 5 分钟内不超过 50 次，请稍后重试。' }, 429);
+    if (cached !== null) {
+      const cachedResult = cached && typeof cached === 'object' && Object.prototype.hasOwnProperty.call(cached, 'payload') ? cached : { payload: cached, upstream: { label: 'GD Studio（缓存）', api: UPSTREAM_API }, failedOver: false };
+      return json({ ok: true, data: cachedResult.payload, provider: cachedResult.upstream?.label || 'GD Studio', endpoint: cachedResult.upstream?.api || UPSTREAM_API, failedOver: !!cachedResult.failedOver, cached: true });
     }
 
     try {
-      const result = await requestProvider(params, { retries: 1 });
+      const result = await requestProvider(params, { retries: 1, rateRequest: request });
       const ttl = action === 'search' ? SEARCH_CACHE_MS : PLAY_URL_CACHE_MS;
-      cacheSet(cacheKey, result.data, ttl);
-      return json({ ok: true, data: result.data, provider: 'music-api.gdstudio.xyz', cached: false });
+      cacheSet(cacheKey, { payload: result.data, upstream: result.upstream, failedOver: result.failedOver }, ttl);
+      const headers = action === 'search' ? { 'Cache-Control': 'public, s-maxage=60, stale-while-revalidate=120' } : { 'Cache-Control': 'no-store' };
+      return json({ ok: true, data: result.data, provider: result.upstream?.label || 'GD Studio', endpoint: result.upstream?.api || UPSTREAM_API, failedOver: !!result.failedOver, cached: false }, 200, headers);
     } catch (error) {
       const status = Number(error.status || 502);
       return json({
         error: error.message || 'GD Studio 音乐服务暂时不可用',
-        provider: 'music-api.gdstudio.xyz',
+        provider: 'GD Studio',
         upstreamStatus: status,
+        tried: error.upstreamFailures || [],
       }, status);
     }
   },
