@@ -1,25 +1,25 @@
-// GD Studio publishes an international endpoint and an alternate official host.
-// The second host is the same provider's domestic/direct edition, not an independent
-// music provider. It is used only when the international API host is unreachable.
+// Use the two hosts supported by GD Studio's maintained public client.
+// The legacy music-api.gdstudio.xyz alias has been returning HTTP 521 and is
+// not part of the current client's supported HOST list.
 const UPSTREAMS = [
-  { id: 'international', label: 'GD Studio 国际版', api: 'https://music-api.gdstudio.xyz/api.php', origin: 'https://music.gdstudio.xyz/' },
-  { id: 'alternate', label: 'GD Studio 备用域名', api: 'https://music.gdstudio.org/api.php', origin: 'https://music.gdstudio.org/' },
+  { id: 'primary', label: 'GD Studio 官方主线路', api: 'https://music.gdstudio.xyz/api.php', signHost: 'music.gdstudio.xyz', timeUrl: 'https://music.gdstudio.xyz/time', origin: 'https://music.gdstudio.xyz' },
+  { id: 'alternate', label: 'GD Studio 官方备用线路', api: 'https://music.gdstudio.org/api.php', signHost: 'music.gdstudio.org', timeUrl: 'https://music.gdstudio.org/time', origin: 'https://music.gdstudio.org' },
 ];
 const UPSTREAM_API = UPSTREAMS[0].api;
 const RETRYABLE_SAME_HOST = new Set([0, 408, 425, 500, 502, 503, 504]);
-const FAILOVER_STATUSES = new Set([0, 403, 404, 408, 425, 500, 502, 503, 504, 521, 522, 523, 524, 525, 526]);
+const FAILOVER_STATUSES = new Set([0, 400, 401, 403, 404, 408, 422, 425, 500, 502, 503, 504, 521, 522, 523, 524, 525, 526]);
 const ALLOWED_SOURCES = new Set(['netease', 'joox', 'bilibili']);
 const ALLOWED_BITRATES = new Set([128, 192, 320, 740, 999]);
 const CACHE = new Map();
 const RATE = new Map();
+const UPSTREAM_COOLDOWN = new Map();
+const SERVER_TIME_CACHE = new Map();
 const CACHE_LIMIT = 160;
 const MAX_REQUESTS_PER_IP_PER_5M = 44;
 const RATE_WINDOW_MS = 5 * 60 * 1000;
 const SEARCH_CACHE_MS = 3 * 60 * 1000;
-// Play URLs can be signed and expire. Keep them only briefly; never reuse a stale 10-minute link.
+const SEARCH_STALE_MS = 30 * 60 * 1000;
 const PLAY_URL_CACHE_MS = 15 * 1000;
-// GD Studio's current web-client signing protocol (client implementation 2026.09.25).
-// The signature is host-specific and must be regenerated for every upstream host.
 const GDSTUDIO_CLIENT_VERSION = '2026.09.25';
 
 const CORS = {
@@ -38,22 +38,29 @@ function json(data, status = 200, extraHeaders = {}) {
   });
 }
 
-function cacheGet(key) {
+function cacheGet(key, { allowStale = false } = {}) {
   const entry = CACHE.get(key);
   if (!entry) return null;
-  if (entry.expiresAt <= Date.now()) {
-    CACHE.delete(key);
-    return null;
-  }
-  return entry.value;
+  const now = Date.now();
+  if (entry.expiresAt > now) return { value: entry.value, stale: false };
+  if (allowStale && entry.staleUntil > now) return { value: entry.value, stale: true };
+  if (entry.staleUntil <= now) CACHE.delete(key);
+  return null;
 }
 
-function cacheSet(key, value, ttlMs) {
+function cacheSet(key, value, ttlMs, staleMs = 0) {
   if (CACHE.size >= CACHE_LIMIT) {
     const first = CACHE.keys().next().value;
     if (first) CACHE.delete(first);
   }
-  CACHE.set(key, { value, expiresAt: Date.now() + ttlMs });
+  const expiresAt = Date.now() + ttlMs;
+  CACHE.set(key, { value, expiresAt, staleUntil: expiresAt + staleMs });
+}
+
+function cooldownForStatus(status) {
+  if ([400, 401, 403, 422].includes(status)) return 2 * 60 * 1000;
+  if ([521, 522, 523, 524, 525, 526, 502, 503, 504, 0].includes(status)) return 30 * 1000;
+  return 15 * 1000;
 }
 
 function checkRateLimit(request, cost = 1) {
@@ -147,42 +154,58 @@ function makeGDStudioSignature(payload, serverTime, host) {
   return md5Hex(`${timePrefix}|${host}|${versionText}|${encodedPayload}`).slice(-8).toUpperCase();
 }
 
-const providerHeaders = host => ({
-  'Accept': 'application/json, text/javascript, */*; q=0.01',
-  'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-  'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36',
-  'Origin': `https://${host}`,
-  'Referer': `https://${host}/`,
-  'X-Requested-With': 'XMLHttpRequest',
-});
+function providerHeaders(upstream) {
+  const origin = upstream.origin || `https://${upstream.signHost}`;
+  return {
+    'Accept': 'application/json, text/javascript, */*; q=0.01',
+    'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+    'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36',
+    'Origin': origin,
+    'Referer': `${origin}/`,
+    'X-Requested-With': 'XMLHttpRequest',
+  };
+}
 
-async function getGDStudioServerTime(host, timeoutMs = 8000) {
+async function getGDStudioServerTime(upstream, timeoutMs = 3500) {
+  const host = upstream.signHost;
+  const cached = SERVER_TIME_CACHE.get(host);
+  if (cached && cached.expiresAt > Date.now()) return cached.value;
+
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const response = await fetch(`https://${host}/time`, {
-      method: 'GET', cache: 'no-store', headers: providerHeaders(host), signal: controller.signal,
+    const response = await fetch(upstream.timeUrl || `https://${host}/time`, {
+      method: 'GET', cache: 'no-store', headers: providerHeaders(upstream), signal: controller.signal,
     });
     const value = (await response.text()).trim();
-    if (response.ok && /^\d{9,13}$/.test(value)) return { value, source: 'provider' };
+    if (response.ok && /^\d{9,13}$/.test(value)) {
+      const result = { value, source: 'provider' };
+      SERVER_TIME_CACHE.set(host, { value: result, expiresAt: Date.now() + 10 * 1000 });
+      return result;
+    }
   } catch {
-    // Match the maintained public client: if /time is temporarily unavailable,
-    // fall back to local Unix time. A bad signature will still be surfaced as 401.
+    // The maintained GD Studio client falls back to local Unix time if /time is unavailable.
   } finally {
     clearTimeout(timer);
   }
-  return { value: String(Math.floor(Date.now() / 1000)), source: 'local-fallback' };
+  const result = { value: String(Math.floor(Date.now() / 1000)), source: 'local-fallback' };
+  SERVER_TIME_CACHE.set(host, { value: result, expiresAt: Date.now() + 8 * 1000 });
+  return result;
 }
 
-async function requestProvider(params, { timeoutMs = 12000, retries = 1, rateRequest = null } = {}) {
+async function requestProvider(params, { timeoutMs = 7000, retries = 0, rateRequest = null, bypassCooldown = false } = {}) {
   const failures = [];
 
   for (const upstream of UPSTREAMS) {
-    const host = new URL(upstream.api).host;
+    const host = upstream.signHost;
+    const cooldownUntil = UPSTREAM_COOLDOWN.get(upstream.id) || 0;
+    if (!bypassCooldown && cooldownUntil > Date.now()) {
+      failures.push({ host, endpoint: upstream.api, status: 0, cooldown: true, message: '线路暂时冷却，跳过重复请求' });
+      continue;
+    }
 
     for (let attempt = 0; attempt <= retries; attempt++) {
-      // Count actual api.php calls (not the required /time synchronization call).
       if (rateRequest && !checkRateLimit(rateRequest)) {
         const error = new Error('LOVE RECORD 音乐代理已达到本 IP 的频率保护上限（5 分钟 44 次上游 API 请求），请稍后再试。');
         error.status = 429;
@@ -191,23 +214,25 @@ async function requestProvider(params, { timeoutMs = 12000, retries = 1, rateReq
         throw error;
       }
 
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      let timer = null;
       try {
-        // GD Studio requires a short-lived, host-bound signature for search and
-        // playback requests. The .org signature must be calculated with its own host.
+        // Synchronize the host clock first; the actual API timeout starts only
+        // after this step, so a slow /time request cannot consume the API budget.
         const actionPayload = params.types === 'search' ? params.name : params.id;
-        const serverTime = await getGDStudioServerTime(host, Math.min(timeoutMs, 8000));
+        const serverTime = await getGDStudioServerTime(upstream, 2500);
         const signedParams = { ...params, s: makeGDStudioSignature(actionPayload, serverTime.value, host) };
         const url = new URL(upstream.api);
         for (const [key, value] of Object.entries(signedParams)) {
           if (value !== undefined && value !== null && value !== '') url.searchParams.set(key, String(value));
         }
 
-        const response = await fetch(url.toString(), {
-          method: 'GET', redirect: 'follow', cache: 'no-store',
-          headers: providerHeaders(host), signal: controller.signal,
-        });
+        const controller = new AbortController();
+        timer = setTimeout(() => controller.abort(), timeoutMs);
+        try {
+          const response = await fetch(url.toString(), {
+            method: 'GET', redirect: 'follow', cache: 'no-store',
+            headers: providerHeaders(upstream), signal: controller.signal,
+          });
         const text = await response.text();
         if (!response.ok) {
           const error = new Error(`上游 HTTP ${response.status}${text ? `：${text.replace(/\s+/g, ' ').slice(0, 140)}` : ''}`);
@@ -216,13 +241,17 @@ async function requestProvider(params, { timeoutMs = 12000, retries = 1, rateReq
           throw error;
         }
         const data = parseProviderBody(text);
+        UPSTREAM_COOLDOWN.delete(upstream.id);
         return {
           data,
           status: response.status,
-          upstream: { id: upstream.id, label: upstream.label, api: upstream.api },
+          upstream: { id: upstream.id, label: upstream.label, api: upstream.api, signHost: host },
           failedOver: upstream.id !== UPSTREAMS[0].id,
-          signature: { version: GDSTUDIO_CLIENT_VERSION, timeSource: serverTime.source },
+          signature: { version: GDSTUDIO_CLIENT_VERSION, timeSource: serverTime.source, signHost: host },
         };
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
       } catch (caught) {
         let error = caught;
         if (caught.name === 'AbortError') {
@@ -233,41 +262,47 @@ async function requestProvider(params, { timeoutMs = 12000, retries = 1, rateReq
           error.status = 0;
         }
         const status = Number(error.status || 0);
-        failures.push({ host, status, message: error.message || '连接失败' });
+        failures.push({ host, endpoint: upstream.api, status, message: error.message || '连接失败' });
 
-        // A 401/400 indicates a rejected request/signature, not a host outage.
-        // Surface it instead of cycling through more hosts with a bad protocol.
         if (status === 429) {
           if (!error.localRateLimit) error.message = `GD Studio 返回 HTTP 429：已触发上游频率限制，请稍后重试。${error.retryAfter ? ` Retry-After: ${error.retryAfter}` : ''}`;
           error.upstreamFailures = failures;
           throw error;
         }
-        if (status === 400 || status === 401 || status === 422) {
-          const fatal = new Error(`GD Studio ${host} 拒绝了已签名请求（HTTP ${status}）：${error.message}`);
-          fatal.status = status;
-          fatal.upstreamFailures = failures;
-          throw fatal;
-        }
 
         if (attempt < retries && RETRYABLE_SAME_HOST.has(status)) {
-          await new Promise(resolve => setTimeout(resolve, 450 * (attempt + 1)));
+          await new Promise(resolve => setTimeout(resolve, 350 * (attempt + 1)));
           continue;
         }
+
         if (!FAILOVER_STATUSES.has(status)) {
           const fatal = new Error(`GD Studio ${host}：${error.message}`);
           fatal.status = status || 502;
           fatal.upstreamFailures = failures;
           throw fatal;
         }
+
+        UPSTREAM_COOLDOWN.set(upstream.id, Date.now() + cooldownForStatus(status));
         break;
-      } finally {
-        clearTimeout(timer);
       }
     }
   }
 
-  const summary = failures.map(item => `${item.host}（${item.status || '连接失败'}）`).join('；');
-  const error = new Error(`GD Studio 的官方音乐接口暂时都无法连接：${summary || '未知网络错误'}。请稍后重试；本地音乐仍可播放。`);
+  const summary = failures.map(item => `${item.host}（${item.status || (item.cooldown ? '冷却中' : '连接失败')}）`).join('；');
+  const statuses = failures.map(item => Number(item.status || 0));
+  if (statuses.length && statuses.every(status => [400, 404, 422].includes(status))) {
+    const error = new Error(`GD Studio 无法识别这首歌曲编号（${summary}）。可以尝试备用歌曲编号后重试。`);
+    error.status = 422;
+    error.upstreamFailures = failures;
+    throw error;
+  }
+  if (statuses.length && statuses.every(status => status === 401)) {
+    const error = new Error(`GD Studio 拒绝了签名请求（${summary}）。请检查上游签名协议版本。`);
+    error.status = 401;
+    error.upstreamFailures = failures;
+    throw error;
+  }
+  const error = new Error(`GD Studio 的官方音乐线路暂时都无法连接：${summary || '各线路正在短暂冷却'}。请稍后重试；本地音乐仍可播放。`);
   error.status = 502;
   error.upstreamFailures = failures;
   throw error;
@@ -336,13 +371,14 @@ export default {
       return json({
         ok: true,
         service: 'LOVE RECORD Music Proxy',
-        version: '1.3.1',
+        version: '1.4.1',
         provider: 'GD Studio',
         preferredUpstream: UPSTREAM_API,
-        failoverUpstreams: UPSTREAMS.map(item => ({ label: item.label, api: item.api })),
+        failoverUpstreams: UPSTREAMS.map(item => ({ label: item.label, api: item.api, signHost: item.signHost })),
+        coolingDown: UPSTREAMS.filter(item => (UPSTREAM_COOLDOWN.get(item.id) || 0) > Date.now()).map(item => item.label),
         apiMode: 'vercel-fetch-web-standard',
-        signature: { enabled: true, clientVersion: GDSTUDIO_CLIENT_VERSION, payload: 'encoded search keyword or track id', timeEndpoint: '/time', hostBound: true },
-        cache: { searchSeconds: SEARCH_CACHE_MS / 1000, playUrlSeconds: PLAY_URL_CACHE_MS / 1000, note: 'serverless instance cache; best-effort only' },
+        signature: { enabled: true, clientVersion: GDSTUDIO_CLIENT_VERSION, payload: 'encoded search keyword or track id', timeEndpoint: 'per signing host', hostBound: true },
+        cache: { searchSeconds: SEARCH_CACHE_MS / 1000, searchStaleSeconds: SEARCH_STALE_MS / 1000, playUrlSeconds: PLAY_URL_CACHE_MS / 1000, note: 'serverless instance cache; best-effort only; stale search results are never used as audio URLs' },
       });
     }
 
@@ -351,24 +387,28 @@ export default {
       try {
         const search = await requestProvider({
           types: 'search', source: 'netease', name: 'First Snow', count: 3, pages: 1,
-        }, { retries: 1, rateRequest: request });
+        }, { retries: 0, rateRequest: request, bypassCooldown: true });
         const rows = extractRows(search.data);
         let playback = { checked: false, available: false, message: '搜索接口已响应，但没有可用于测试播放的曲目' };
         if (rows.length) {
           const first = rows[0];
-          const id = String(first.id ?? first.track_id ?? first.song_id ?? '').trim();
-          if (id) {
+          const ids = [...new Set([first.id, first.track_id, first.url_id, first.song_id].map(value => String(value ?? '').trim()).filter(Boolean))];
+          if (ids.length) {
             playback.checked = true;
-            try {
-              const resolved = await requestProvider({
-                types: 'url', source: String(first.source || 'netease'), id, br: 320,
-              }, { retries: 1, rateRequest: request });
-              playback.available = !!extractPlayableUrl(resolved.data);
-              playback.message = playback.available ? '已成功取得歌曲播放地址' : '搜索成功，但上游没有返回有效播放地址';
-              playback.upstream = resolved.upstream?.label || 'GD Studio';
-              playback.failedOver = !!resolved.failedOver;
-            } catch (error) {
-              playback.message = error.message || '播放地址解析失败';
+            for (const id of ids) {
+              try {
+                const resolved = await requestProvider({
+                  types: 'url', source: String(first.source || 'netease'), id, br: 320,
+                }, { retries: 0, rateRequest: request, bypassCooldown: true });
+                playback.available = !!extractPlayableUrl(resolved.data);
+                playback.message = playback.available ? '已成功取得歌曲播放地址' : '搜索成功，但上游没有返回有效播放地址';
+                playback.upstream = resolved.upstream?.label || 'GD Studio';
+                playback.failedOver = !!resolved.failedOver;
+                if (playback.available) break;
+              } catch (error) {
+                playback.message = error.message || '播放地址解析失败';
+                if (Number(error.status) !== 422) break;
+              }
             }
           }
         }
@@ -401,18 +441,26 @@ export default {
 
     const cacheKey = JSON.stringify(params);
     const cached = cacheGet(cacheKey);
-    if (cached !== null) {
-      const cachedResult = cached && typeof cached === 'object' && Object.prototype.hasOwnProperty.call(cached, 'payload') ? cached : { payload: cached, upstream: { label: 'GD Studio（缓存）', api: UPSTREAM_API }, failedOver: false };
-      return json({ ok: true, data: cachedResult.payload, provider: cachedResult.upstream?.label || 'GD Studio', endpoint: cachedResult.upstream?.api || UPSTREAM_API, failedOver: !!cachedResult.failedOver, cached: true });
+    if (cached && !cached.stale) {
+      const cachedResult = cached.value;
+      return json({ ok: true, data: cachedResult.payload, provider: cachedResult.upstream?.label || 'GD Studio', endpoint: cachedResult.upstream?.api || UPSTREAM_API, failedOver: !!cachedResult.failedOver, cached: true, stale: false });
     }
 
     try {
-      const result = await requestProvider(params, { retries: 1, rateRequest: request });
+      const result = await requestProvider(params, { retries: 0, rateRequest: request });
       const ttl = action === 'search' ? SEARCH_CACHE_MS : PLAY_URL_CACHE_MS;
-      cacheSet(cacheKey, { payload: result.data, upstream: result.upstream, failedOver: result.failedOver }, ttl);
-      const headers = action === 'search' ? { 'Cache-Control': 'public, s-maxage=60, stale-while-revalidate=120' } : { 'Cache-Control': 'no-store' };
-      return json({ ok: true, data: result.data, provider: result.upstream?.label || 'GD Studio', endpoint: result.upstream?.api || UPSTREAM_API, failedOver: !!result.failedOver, cached: false }, 200, headers);
+      const staleMs = action === 'search' ? SEARCH_STALE_MS : 0;
+      cacheSet(cacheKey, { payload: result.data, upstream: result.upstream, failedOver: result.failedOver }, ttl, staleMs);
+      const headers = action === 'search' ? { 'Cache-Control': 'public, s-maxage=90, stale-while-revalidate=300' } : { 'Cache-Control': 'no-store' };
+      return json({ ok: true, data: result.data, provider: result.upstream?.label || 'GD Studio', endpoint: result.upstream?.api || UPSTREAM_API, failedOver: !!result.failedOver, cached: false, stale: false }, 200, headers);
     } catch (error) {
+      // Search metadata can safely fall back to a recent cached result. Never do
+      // this for playback URLs because signed stream links expire quickly.
+      const stale = action === 'search' ? cacheGet(cacheKey, { allowStale: true }) : null;
+      if (stale?.stale) {
+        const value = stale.value;
+        return json({ ok: true, data: value.payload, provider: value.upstream?.label || 'GD Studio（最近缓存）', endpoint: value.upstream?.api || UPSTREAM_API, failedOver: !!value.failedOver, cached: true, stale: true, warning: '音乐源暂时不可用，当前显示最近一次成功的搜索结果；播放时会重新获取实时音源。' });
+      }
       const status = Number(error.status || 502);
       return json({
         error: error.message || 'GD Studio 音乐服务暂时不可用',
