@@ -1,15 +1,1 @@
-{
-  "name": "love-record-music-proxy",
-  "private": true,
-  "version": "1.4.0",
-  "type": "module",
-  "engines": {
-    "node": ">=20"
-  },
-  "scripts": {
-    "test": "node test/failover-smoke.mjs && node test/aggregate-smoke.mjs"
-  },
-  "dependencies": {
-    "@meting/core": "1.6.2"
-  }
-}
+{"type":"module"}
