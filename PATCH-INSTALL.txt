@@ -1,0 +1,10 @@
+LOVE RECORD Music Proxy v1.4.1 — 后台小 Patch
+
+把本目录 api/music.js 覆盖到原 Vercel 仓库的 api/music.js。package.json 只更新版本号，不增删依赖；README 和 test 是说明与本地测试。
+部署到原有 Vercel 项目，URL 不变。
+
+部署后先打开：
+/api/music?action=health （检查代理函数自身）
+/api/music?action=diagnose （实时检查搜索与播放地址）
+
+注意：本地测试使用模拟上游，只有部署后的 diagnose 能验证 GD Studio 当时是否可用。
