@@ -1,0 +1,22 @@
+LOVE RECORD 网易云登录接口 · 仅新增文件补丁
+
+本补丁只新增一个文件：api/netease.js
+不会覆盖、编辑或删除现有项目中的任何文件，包括：
+- api/music.js
+- package.json
+- test/failover-smoke.mjs
+- README.md
+
+安装方法：
+1. 打开你现有 love-record-music-proxy 项目的仓库。
+2. 在原有 api 文件夹中新增文件：netease.js
+3. 将本补丁中的 api/netease.js 完整内容放入该文件。
+4. 提交并触发原 Vercel 项目重新部署。
+5. 部署后先访问 /api/music?action=health，确认原音乐代理仍正常；网易云接口本身由 POST /api/netease 调用。
+
+说明：
+- 项目原 package.json 已声明 type=module、Node >=20；新增文件使用原生 Node crypto，不新增 npm 依赖。
+- 该接口通过同一 Vercel 项目的 /api/music?action=url 复用现有歌曲音源代理。
+- 前端位于 GitHub Pages 时，不能用相对路径 /api/netease；下一步需要把 LOVE RECORD 的网易云 API 请求地址指向你的 Vercel 项目完整域名，例如 https://你的项目.vercel.app/api/netease。请勿把示例域名直接当真实地址使用。
+- 网易云登录 Cookie 在请求体中传输，服务端不做持久化，也不会写入日志；客户端仍按原音乐账号模块存放在本机 IndexedDB。
+- 此文件使用网易云非官方 WebAPI 协议。网易云可能调整接口或触发风控；当前仅完成代码级检查与本地模拟测试，尚未对你的账号进行真实扫码验证。
