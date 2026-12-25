@@ -1,1 +1,8 @@
-{"type":"module"}
+{
+  "name": "love-record-music-proxy",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@meting/core": "1.6.2"
+  }
+}

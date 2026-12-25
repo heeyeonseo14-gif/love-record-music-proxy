@@ -1,4 +1,4 @@
-# LOVE RECORD Music Proxy · v1.4.1
+# LOVE RECORD Music Proxy · aggregate playback v1.2.0
 
 Vercel Web Standard function proxy for GD Studio music search and playback.
 
@@ -35,3 +35,14 @@ The proxy adds the `s` signature internally. The frontend continues calling the 
 Run `npm test` in the project root. Tests mock the two upstreams and verify signatures, search, playback URL resolution, `.org` failover, stale-search-only fallback, and rate limiting. Mock tests do not guarantee that the live provider will be available; use the live `diagnose` URL after deployment.
 
 GD Studio's public API is operated by a third party. Follow its attribution and usage terms; its published documentation describes the API as intended for study purposes and not commercial use.
+
+
+## Aggregate playback reliability patch (1.2.0)
+
+- Pins `@meting/core` to `1.6.2` in `package.json`; the previous project ZIP imported this dependency without declaring it, which made clean/reproducible Vercel installs unreliable.
+- Tries 320, 192, then 128 kbps for each provider before declaring the source unavailable. This helps when an upstream exposes a lower quality stream but not the requested high-bitrate stream.
+- Gives each upstream HTTP request 7.5 seconds and each provider's full URL resolution 16 seconds. This accounts for providers such as Tencent that make a nested song-detail / VKey request.
+- Stops retrying a provider's bitrate ladder when it returns HTTP 403 or an HTML verification page; a quality change cannot resolve an access block.
+- When searching fallback providers, tries `title + artist` first and then title alone, while still requiring an exact normalized title and a compatible artist before selecting a substitute.
+
+These changes improve resolution attempts but cannot create an audio URL when the upstream returns an empty URL, blocks the request, or has no licensed stream for the track. Verify actual playback with a track that is playable in the provider's own service.
