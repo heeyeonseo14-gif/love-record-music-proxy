@@ -1,48 +1,55 @@
-# LOVE RECORD Music Proxy · aggregate playback v1.2.0
+# LOVE RECORD Music Proxy · v1.3.1
 
-Vercel Web Standard function proxy for GD Studio music search and playback.
+Vercel Web Standard function proxy for GD Studio's public music API.
 
-## Reliability fixes in v1.4.1
+## What changed in v1.3.1
 
-- Uses the two hosts in GD Studio's maintained public client: `music.gdstudio.xyz` first and `music.gdstudio.org` as its alternate host. The legacy `music-api.gdstudio.xyz` alias is no longer the preferred route because it was returning HTTP 521 and is not in the current maintained client's supported-host list.
-- Synchronizes time from each host's `/time` endpoint and signs requests with that host's own name and the current public client version `2026.09.25`. Search signs the encoded keyword; playback signs the encoded track ID.
-- Sends matching `Origin` and `Referer` headers for each official host.
-- Starts the API-call timeout only after the time-sync step, so time synchronization no longer consumes the main API request's timeout budget.
-- Adds short per-host cooldowns to avoid hammering a route that just failed.
-- Keeps successful search metadata fresh for 3 minutes and can serve the last successful search result for up to 30 minutes during an outage. It never serves stale playback URLs; signed audio URLs are cached for 15 seconds only.
-- Keeps a best-effort per-IP/per-instance ceiling of 44 upstream API calls in 5 minutes. The provider documentation describes a request limit of 50 requests per 5 minutes.
+- Adds GD Studio's current signed-request protocol to **both** official hosts.
+- Fetches each host's `/time` endpoint and calculates a host-bound `s` signature using the current public-client version `2026.09.25`.
+- Signs search requests with the encoded keyword and playback URL requests with the encoded track ID.
+- Uses the correct `.xyz` or `.org` host value when creating each signature; a signature generated for one host is not reused on the other.
+- Sends the browser-style Origin, Referer, X-Requested-With, Accept, and Content-Type headers expected by the maintained GD Studio client.
+- Keeps `.xyz` as the preferred host and uses `.org` only as a fallback for network/gateway failures.
+- Treats HTTP 400/401/422 as request/protocol rejection and reports it clearly instead of misclassifying it as an outage.
+- Keeps search results for 3 minutes and playback URLs for 15 seconds.
+- Fixes the `npm test` script path.
 
-The `.xyz` and `.org` hosts belong to the same provider, so failover helps with a single-host or route issue but cannot guarantee service during a provider-wide outage. The public client implementation and host configuration were checked against the maintained GD Studio client `2026.09.25`.
+**Important:** `.xyz` and `.org` are two GD Studio entry points, not independent providers. Host failover can help with a single-host issue, but cannot ensure availability during a GD Studio-wide outage. GD Studio's published API documentation lists Netease, JOOX, and Bilibili among its available sources, and states a request limit of 50 requests per 5 minutes. The proxy applies a best-effort per-IP/per-instance ceiling of 44 actual `api.php` calls in 5 minutes. Follow GD Studio's attribution and usage terms; its documentation describes the API as for study purposes only and not for commercial use.
 
 ## Deploy
 
-1. Replace only the existing Vercel project's `api/music.js` with this patch's `api/music.js`.
-2. Update `package.json` only if you want the displayed project version to match `1.4.1`; there are no dependency changes.
-3. Deploy the same Vercel project so the existing public proxy URL stays unchanged.
-4. Check `https://YOUR-PROJECT.vercel.app/api/music?action=health`. This verifies the proxy function, not upstream availability.
-5. Check `https://YOUR-PROJECT.vercel.app/api/music?action=diagnose` to perform a signed search and playback-URL lookup against a live upstream.
+1. Replace the existing Vercel project's `api/music.js` with this package's `api/music.js`.
+2. Keep `package.json` at the project root.
+3. Deploy to the same Vercel project so the public proxy URL does not change.
+4. Test the endpoints below after deployment.
 
 ## Endpoints
 
+Health check (tests the Vercel function itself and reports signing metadata):
+
+`https://YOUR-PROJECT.vercel.app/api/music?action=health`
+
+Upstream diagnosis (tests a signed search and then attempts a signed playback URL lookup):
+
+`https://YOUR-PROJECT.vercel.app/api/music?action=diagnose`
+
+The diagnostic reports search host, result count, playback availability, fallback usage, and attempted upstream failures. A successful health check alone does not prove that GD Studio is reachable.
+
+## Requests
+
 - Search: `action=search&source=netease|joox|bilibili&name=...&count=...&pages=...`
 - Playback URL: `action=url&source=...&id=TRACK_ID&br=128|192|320|740|999`
-- Diagnose: `action=diagnose`
 
-The proxy adds the `s` signature internally. The frontend continues calling the same `/api/music` route; no Spotify code or frontend provider setting needs to change.
+The proxy adds the required `s` signature internally; the frontend does not need to calculate it.
+
+The proxy keeps an in-memory cache per serverless instance; this is best-effort only because Vercel may create or recycle instances. Playback URLs are retained in memory for 15 seconds only.
+
+The rate limiter counts actual `api.php` calls, including retries and host fallback. It does not count the `/time` synchronization endpoint. Vercel serverless instances may be recycled or multiplied, so the limiter is best-effort per instance, not a global quota across every deployment instance.
+
+The proxy does not relay or store audio files; the player streams the returned URL. Keep GD Studio attribution and follow the provider's terms.
 
 ## Local checks
 
-Run `npm test` in the project root. Tests mock the two upstreams and verify signatures, search, playback URL resolution, `.org` failover, stale-search-only fallback, and rate limiting. Mock tests do not guarantee that the live provider will be available; use the live `diagnose` URL after deployment.
+Run `npm test` in the project root. Tests verify the MD5 signature format against Node's crypto implementation, host-specific signatures, `.xyz` 521 to `.org` fallback, search plus playback resolution, health metadata, and the local request limiter.
 
-GD Studio's public API is operated by a third party. Follow its attribution and usage terms; its published documentation describes the API as intended for study purposes and not commercial use.
-
-
-## Aggregate playback reliability patch (1.2.0)
-
-- Pins `@meting/core` to `1.6.2` in `package.json`; the previous project ZIP imported this dependency without declaring it, which made clean/reproducible Vercel installs unreliable.
-- Tries 320, 192, then 128 kbps for each provider before declaring the source unavailable. This helps when an upstream exposes a lower quality stream but not the requested high-bitrate stream.
-- Gives each upstream HTTP request 7.5 seconds and each provider's full URL resolution 16 seconds. This accounts for providers such as Tencent that make a nested song-detail / VKey request.
-- Stops retrying a provider's bitrate ladder when it returns HTTP 403 or an HTML verification page; a quality change cannot resolve an access block.
-- When searching fallback providers, tries `title + artist` first and then title alone, while still requiring an exact normalized title and a compatible artist before selecting a substitute.
-
-These changes improve resolution attempts but cannot create an audio URL when the upstream returns an empty URL, blocks the request, or has no licensed stream for the track. Verify actual playback with a track that is playable in the provider's own service.
+The automated tests use mocked upstream responses. They do **not** guarantee that the real upstream service is available or that the provider has not changed its signing version. The current signing version is based on the maintained public GD Studio client implementation `2026.09.25`; update `GDSTUDIO_CLIENT_VERSION` if the provider changes its protocol.
